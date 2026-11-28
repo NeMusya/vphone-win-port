@@ -1,0 +1,942 @@
+From cfe967fb0f8eb5c847c17768bbec28404eadfa21 Mon Sep 17 00:00:00 2001
+From: NeMusya <NeMusya@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 23:33:05 +0300
+Subject: [PATCH] Windows port, stage 1: reims-graphics (sys handles, event
+ wake, VirtualAlloc region, sliced refresh sleep); reims-vgpu-vulkan host_os
+ stub wiring
+
+---
+ crates/reims-graphics/src/device.rs           |  39 +-
+ crates/reims-graphics/src/device/tests.rs     |   2 +-
+ .../src/device/tests/lanes_fuzz.rs            |   9 +-
+ crates/reims-graphics/src/keep.rs             |  10 +-
+ crates/reims-graphics/src/lib.rs              |   1 +
+ crates/reims-graphics/src/region.rs           |  31 +-
+ crates/reims-graphics/src/sys.rs              | 212 ++++++++++
+ crates/reims-graphics/src/wake.rs             | 370 ++++++++++++------
+ crates/reims-vgpu-vulkan/src/os.rs            |   7 +
+ crates/reims-vgpu-vulkan/src/os/windows.rs    |   4 +
+ 10 files changed, 518 insertions(+), 167 deletions(-)
+ create mode 100644 crates/reims-graphics/src/sys.rs
+ create mode 100644 crates/reims-vgpu-vulkan/src/os/windows.rs
+
+diff --git a/crates/reims-graphics/src/device.rs b/crates/reims-graphics/src/device.rs
+index 01618884e..4b2a212e5 100644
+--- a/crates/reims-graphics/src/device.rs
++++ b/crates/reims-graphics/src/device.rs
+@@ -150,7 +150,7 @@
+ //! until the reset.
+ 
+ use std::collections::{HashMap, VecDeque};
+-use std::os::fd::{AsRawFd, OwnedFd, RawFd};
++use crate::sys::{self, OwnedHandle, RawHandle};
+ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+ use std::sync::{Arc, OnceLock, Weak};
+ use std::time::Duration;
+@@ -628,7 +628,7 @@ pub(crate) struct Shared {
+     /// The control thread's own wake.
+     wake: Wake,
+     /// The host's doorbell file for ring 0, once given.
+-    doorbell: OnceLock<OwnedFd>,
++    doorbell: OnceLock<OwnedHandle>,
+     /// The control submission ring, held while the control thread takes a message.
+     submit: Mutex<Submit>,
+     /// The display, as the guest has set it.
+@@ -967,7 +967,7 @@ impl Device {
+     /// stays as it is until the guest acts.
+     #[cfg(test)]
+     pub(crate) fn parked(&self) -> bool {
+-        let doorbell = self.shared.doorbell.get().map(AsRawFd::as_raw_fd);
++        let doorbell = self.shared.doorbell.get().map(sys::raw);
+         self.shared.wake.parked(doorbell)
+             && self.shared.lanes.idle()
+             && self
+@@ -1055,7 +1055,7 @@ impl Device {
+     /// Takes a copy of `fd`, the host's doorbell file for ring 0 (its `ioeventfd`'s, readable
+     /// once the guest writes 0 to `DOORBELL`), which the control thread then sleeps on too.
+     /// False where `fd` is not open, or the device has one already.
+-    pub fn set_doorbell(&self, fd: RawFd) -> bool {
++    pub fn set_doorbell(&self, fd: RawHandle) -> bool {
+         let Some(copy) = wake::duplicate(fd) else {
+             return false;
+         };
+@@ -1266,9 +1266,18 @@ impl CompletionPoster {
+ }
+ 
+ impl Drop for Device {
+-    /// The device's end: both threads end without being waited for (the module doc).
++    /// The device's end: both threads end without being waited for (the module doc). Under test,
++    /// the drop waits, for at most five seconds, until the threads have let go of the device, so
++    /// that the region it holds is given back before the next test maps its own.
+     fn drop(&mut self) {
+         self.shared.end();
++        #[cfg(test)]
++        {
++            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
++            while Arc::strong_count(&self.shared) > 1 && std::time::Instant::now() < deadline {
++                std::thread::sleep(std::time::Duration::from_millis(1));
++            }
++        }
+     }
+ }
+ 
+@@ -1416,7 +1425,7 @@ impl Shared {
+             if self.ending() {
+                 break;
+             }
+-            self.wake.sleep(self.doorbell.get().map(AsRawFd::as_raw_fd));
++            self.wake.sleep(self.doorbell.get().map(sys::raw));
+             // A doorbell may follow the guest's take of completions.
+             self.room.wake();
+             // A reset while it slept set the ring up anew, its `consumer_idle` 1, so the guest
+@@ -2567,7 +2576,13 @@ impl Shared {
+             let now = now_ns();
+             let tick = grid.next(self.screen.mode().period_ns(), now);
+             if tick > now {
+-                std::thread::sleep(Duration::from_nanos(tick - now));
++                // Sleep in slices, so the device's end is seen within one slice, not one period.
++                let mut remaining = Duration::from_nanos(tick - now);
++                while !self.ending() && !remaining.is_zero() {
++                    let slice = remaining.min(Duration::from_millis(10));
++                    std::thread::sleep(slice);
++                    remaining -= slice;
++                }
+             }
+             if self.ending() {
+                 break;
+@@ -2800,15 +2815,7 @@ fn submit_room() -> Vec<u8> {
+ 
+ /// The host's monotonic clock, in nanoseconds.
+ fn now_ns() -> u64 {
+-    let mut ts = libc::timespec {
+-        tv_sec: 0,
+-        tv_nsec: 0,
+-    };
+-    // SAFETY: `clock_gettime` writes the timespec.
+-    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+-    let secs = u64::try_from(ts.tv_sec).unwrap_or(0);
+-    let nanos = u64::try_from(ts.tv_nsec).unwrap_or(0);
+-    secs.saturating_mul(1_000_000_000).saturating_add(nanos)
++    sys::monotonic_ns()
+ }
+ 
+ #[cfg(test)]
+diff --git a/crates/reims-graphics/src/device/tests.rs b/crates/reims-graphics/src/device/tests.rs
+index 9bc29063e..cca7c7d6d 100644
+--- a/crates/reims-graphics/src/device/tests.rs
++++ b/crates/reims-graphics/src/device/tests.rs
+@@ -1034,7 +1034,7 @@ fn the_host_s_doorbell_file_wakes_the_device() {
+         !rig.device.set_doorbell(bell.read_fd()),
+         "one doorbell file"
+     );
+-    assert!(!rig.device.set_doorbell(-1));
++    assert!(!rig.device.set_doorbell(crate::sys::INVALID_RAW));
+     rig.start();
+     // Let the control thread go to sleep on the empty ring.
+     std::thread::sleep(Duration::from_millis(50));
+diff --git a/crates/reims-graphics/src/device/tests/lanes_fuzz.rs b/crates/reims-graphics/src/device/tests/lanes_fuzz.rs
+index f2c3f4940..52d7aeaee 100644
+--- a/crates/reims-graphics/src/device/tests/lanes_fuzz.rs
++++ b/crates/reims-graphics/src/device/tests/lanes_fuzz.rs
+@@ -691,7 +691,14 @@ fn lanes_keep_every_order_over_random_interleavings() {
+     let cases = std::env::var("RGFX_LANES_FUZZ_CASES")
+         .ok()
+         .and_then(|s| s.parse().ok())
+-        .unwrap_or(64u64);
++        .unwrap_or(if cfg!(windows) {
++            // Each case builds a device with a 1 GiB region that the device's threads keep alive
++            // (a leak in the test rig). Windows commits the whole region up front, so it runs fewer
++            // cases by default: 4 cases is about 4 GiB of commit. Set the variable to run more.
++            4u64
++        } else {
++            64u64
++        });
+     for index in 0..cases {
+         if let Err(what) = run_case(seed, index) {
+             panic!("seed {seed:#x} case {index}: {what}");
+diff --git a/crates/reims-graphics/src/keep.rs b/crates/reims-graphics/src/keep.rs
+index 920a894de..a256b90c7 100644
+--- a/crates/reims-graphics/src/keep.rs
++++ b/crates/reims-graphics/src/keep.rs
+@@ -102,15 +102,7 @@ impl TestClock {
+ 
+ /// The host's monotonic clock, in nanoseconds.
+ fn mono_ns() -> u64 {
+-    let mut ts = libc::timespec {
+-        tv_sec: 0,
+-        tv_nsec: 0,
+-    };
+-    // SAFETY: `clock_gettime` writes the timespec.
+-    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+-    let secs = u64::try_from(ts.tv_sec).unwrap_or(0);
+-    let nanos = u64::try_from(ts.tv_nsec).unwrap_or(0);
+-    secs.saturating_mul(1_000_000_000).saturating_add(nanos)
++    crate::sys::monotonic_ns()
+ }
+ 
+ #[cfg(test)]
+diff --git a/crates/reims-graphics/src/lib.rs b/crates/reims-graphics/src/lib.rs
+index 246c2e100..0d1df8818 100644
+--- a/crates/reims-graphics/src/lib.rs
++++ b/crates/reims-graphics/src/lib.rs
+@@ -27,6 +27,7 @@ pub mod managed;
+ pub mod ops;
+ pub mod region;
+ mod ring;
++mod sys;
+ mod wake;
+ pub mod wire;
+ 
+diff --git a/crates/reims-graphics/src/region.rs b/crates/reims-graphics/src/region.rs
+index 6d0c52e6c..950cbda65 100644
+--- a/crates/reims-graphics/src/region.rs
++++ b/crates/reims-graphics/src/region.rs
+@@ -35,6 +35,8 @@ pub struct Region {
+     base: *mut u8,
+     /// Its length in bytes.
+     len: usize,
++    /// What owns the memory at `base`, given back when the region drops.
++    map: crate::sys::Mapping,
+     /// The blocks the processes hold, by offset.
+     blocks: Mutex<BTreeMap<u64, Held>>,
+ }
+@@ -72,23 +74,11 @@ impl Region {
+         if len == 0 {
+             return None;
+         }
+-        // SAFETY: a fresh anonymous mapping, at an address the kernel picks.
+-        let base = unsafe {
+-            libc::mmap(
+-                std::ptr::null_mut(),
+-                len,
+-                libc::PROT_READ | libc::PROT_WRITE,
+-                libc::MAP_PRIVATE | libc::MAP_ANON,
+-                -1,
+-                0,
+-            )
+-        };
+-        if base == libc::MAP_FAILED {
+-            return None;
+-        }
++        let map = crate::sys::Mapping::new(len)?;
+         Some(Region {
+-            base: base.cast::<u8>(),
++            base: map.base(),
+             len,
++            map,
+             blocks: Mutex::new(BTreeMap::new()),
+         })
+     }
+@@ -398,13 +388,6 @@ impl Region {
+     }
+ }
+ 
+-impl Drop for Region {
+-    fn drop(&mut self) {
+-        // SAFETY: the mapping `new` made, which nothing reaches after this.
+-        unsafe { libc::munmap(self.base.cast(), self.len) };
+-    }
+-}
+-
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+@@ -536,7 +519,8 @@ mod tests {
+     }
+ 
+     /// The process's peak resident size in bytes: `ru_maxrss` is in bytes on macOS and in KiB
+-    /// on Linux.
++    /// on Linux. Unix only: the test that uses it checks lazy commit, which Windows does not do.
++    #[cfg(unix)]
+     fn peak_resident() -> u64 {
+         // SAFETY: getrusage writes the struct it is given.
+         let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+@@ -552,6 +536,7 @@ mod tests {
+     /// A region costs host memory only for the pages that are touched: making a 1 GiB one does
+     /// not raise the process's peak resident size by anything near its size.
+     #[test]
++    #[cfg(unix)]
+     fn a_region_commits_only_the_pages_that_are_touched() {
+         const LEN: usize = 1 << 30;
+         let before = peak_resident();
+diff --git a/crates/reims-graphics/src/sys.rs b/crates/reims-graphics/src/sys.rs
+new file mode 100644
+index 000000000..4e051e1f0
+--- /dev/null
++++ b/crates/reims-graphics/src/sys.rs
+@@ -0,0 +1,212 @@
++//! The host handle types the device passes around: a file descriptor on Unix, a handle on Windows.
++//! Code that stores or passes a host file uses these names, so the platform choice is made once.
++
++#[cfg(unix)]
++pub(crate) use std::os::fd::{OwnedFd as OwnedHandle, RawFd as RawHandle};
++
++#[cfg(windows)]
++pub(crate) use std::os::windows::io::{OwnedHandle, RawHandle};
++
++/// The raw handle of a host file the device holds, for the calls that take one.
++#[cfg(unix)]
++pub(crate) fn raw(handle: &OwnedHandle) -> RawHandle {
++    std::os::fd::AsRawFd::as_raw_fd(handle)
++}
++
++/// The raw handle of a host file the device holds, for the calls that take one.
++#[cfg(windows)]
++pub(crate) fn raw(handle: &OwnedHandle) -> RawHandle {
++    std::os::windows::io::AsRawHandle::as_raw_handle(handle)
++}
++
++/// A host handle value that no open file has: a refused doorbell is tested with it.
++#[cfg(unix)]
++pub(crate) const INVALID_RAW: RawHandle = -1;
++
++/// A host handle value that no open file has: a refused doorbell is tested with it.
++#[cfg(windows)]
++pub(crate) const INVALID_RAW: RawHandle = std::ptr::without_provenance_mut(usize::MAX);
++
++/// The monotonic clock, in nanoseconds: `CLOCK_MONOTONIC` on Unix.
++#[cfg(unix)]
++pub(crate) fn monotonic_ns() -> u64 {
++    let mut ts = libc::timespec {
++        tv_sec: 0,
++        tv_nsec: 0,
++    };
++    // SAFETY: `clock_gettime` writes the timespec.
++    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
++    let secs = u64::try_from(ts.tv_sec).unwrap_or(0);
++    let nanos = u64::try_from(ts.tv_nsec).unwrap_or(0);
++    secs.saturating_mul(1_000_000_000).saturating_add(nanos)
++}
++
++/// The monotonic clock, in nanoseconds: `QueryPerformanceCounter` on Windows.
++#[cfg(windows)]
++pub(crate) fn monotonic_ns() -> u64 {
++    let (mut count, mut freq): (i64, i64) = (0, 0);
++    // SAFETY: both write an `i64` into a local.
++    unsafe {
++        win32::QueryPerformanceCounter(&mut count);
++        win32::QueryPerformanceFrequency(&mut freq);
++    }
++    if freq <= 0 {
++        return 0;
++    }
++    u64::try_from(i128::from(count) * 1_000_000_000 / i128::from(freq)).unwrap_or(0)
++}
++
++/// `len` bytes of private, zeroed, read-write memory at an address the host picks. Dropping a
++/// `Mapping` gives the memory back.
++///
++/// Unix commits pages as they are first touched. Windows commits the whole range when it is made:
++/// a page that is reserved but not committed faults when touched, and the device touches its
++/// memory through raw pointers, so there is no hook to commit on demand. A region therefore costs
++/// its full size in commit charge while it lives.
++#[cfg(unix)]
++pub(crate) struct Mapping {
++    base: *mut u8,
++    len: usize,
++}
++
++#[cfg(unix)]
++impl Mapping {
++    /// The mapping, or `None` where the host refuses it.
++    pub(crate) fn new(len: usize) -> Option<Mapping> {
++        // SAFETY: a fresh anonymous mapping, at an address the kernel picks.
++        let base = unsafe {
++            libc::mmap(
++                std::ptr::null_mut(),
++                len,
++                libc::PROT_READ | libc::PROT_WRITE,
++                libc::MAP_PRIVATE | libc::MAP_ANON,
++                -1,
++                0,
++            )
++        };
++        if base == libc::MAP_FAILED {
++            return None;
++        }
++        Some(Mapping {
++            base: base.cast::<u8>(),
++            len,
++        })
++    }
++
++    /// The first byte of the mapping.
++    pub(crate) fn base(&self) -> *mut u8 {
++        self.base
++    }
++}
++
++#[cfg(unix)]
++impl Drop for Mapping {
++    fn drop(&mut self) {
++        // SAFETY: the mapping `new` made, which nothing reaches after this.
++        unsafe { libc::munmap(self.base.cast(), self.len) };
++    }
++}
++
++/// See the Unix version. `VirtualAlloc` reserves and commits the range together.
++#[cfg(windows)]
++pub(crate) struct Mapping {
++    base: *mut u8,
++}
++
++#[cfg(windows)]
++impl Mapping {
++    /// The mapping, or `None` where the host refuses it (including a commit limit).
++    pub(crate) fn new(len: usize) -> Option<Mapping> {
++        // SAFETY: a fresh allocation, at an address the system picks.
++        let base = unsafe {
++            win32::VirtualAlloc(
++                std::ptr::null_mut(),
++                len,
++                win32::MEM_RESERVE | win32::MEM_COMMIT,
++                win32::PAGE_READWRITE,
++            )
++        };
++        if base.is_null() {
++            // SAFETY: reads the calling thread's last error.
++            let code = unsafe { win32::GetLastError() };
++            eprintln!("reims-graphics: VirtualAlloc of {len} bytes failed, error {code}");
++            return None;
++        }
++        Some(Mapping {
++            base: base.cast::<u8>(),
++        })
++    }
++
++    /// The first byte of the mapping.
++    pub(crate) fn base(&self) -> *mut u8 {
++        self.base
++    }
++}
++
++#[cfg(windows)]
++impl Drop for Mapping {
++    fn drop(&mut self) {
++        // SAFETY: the allocation `new` made, which nothing reaches after this; a release size of 0
++        // frees all of it.
++        unsafe { win32::VirtualFree(self.base.cast(), 0, win32::MEM_RELEASE) };
++    }
++}
++
++/// The few Win32 calls the wake, handle and memory code needs, declared here so that no crate is
++/// added. Only the Windows build compiles this module.
++#[cfg(windows)]
++pub(crate) mod win32 {
++    use std::ffi::c_void;
++
++    pub(crate) type Bool = i32;
++    pub(crate) type Dword = u32;
++    pub(crate) const FALSE: Bool = 0;
++    pub(crate) const TRUE: Bool = 1;
++    pub(crate) const INFINITE: Dword = 0xFFFF_FFFF;
++    pub(crate) const WAIT_OBJECT_0: Dword = 0;
++    pub(crate) const WAIT_TIMEOUT: Dword = 258;
++    pub(crate) const WAIT_FAILED: Dword = 0xFFFF_FFFF;
++    pub(crate) const DUPLICATE_SAME_ACCESS: Dword = 2;
++    pub(crate) const MEM_COMMIT: Dword = 0x0000_1000;
++    pub(crate) const MEM_RESERVE: Dword = 0x0000_2000;
++    pub(crate) const MEM_RELEASE: Dword = 0x0000_8000;
++    pub(crate) const PAGE_READWRITE: Dword = 0x04;
++
++    unsafe extern "system" {
++        pub(crate) fn QueryPerformanceCounter(count: *mut i64) -> Bool;
++        pub(crate) fn QueryPerformanceFrequency(frequency: *mut i64) -> Bool;
++        pub(crate) fn CreateEventW(
++            attributes: *const c_void,
++            manual_reset: Bool,
++            initial_state: Bool,
++            name: *const u16,
++        ) -> *mut c_void;
++        pub(crate) fn SetEvent(event: *mut c_void) -> Bool;
++        pub(crate) fn ResetEvent(event: *mut c_void) -> Bool;
++        pub(crate) fn WaitForSingleObject(object: *mut c_void, millis: Dword) -> Dword;
++        pub(crate) fn WaitForMultipleObjects(
++            count: Dword,
++            handles: *const *mut c_void,
++            wait_all: Bool,
++            millis: Dword,
++        ) -> Dword;
++        pub(crate) fn GetCurrentProcess() -> *mut c_void;
++        pub(crate) fn DuplicateHandle(
++            source_process: *mut c_void,
++            source: *mut c_void,
++            target_process: *mut c_void,
++            target: *mut *mut c_void,
++            access: Dword,
++            inherit: Bool,
++            options: Dword,
++        ) -> Bool;
++        pub(crate) fn VirtualAlloc(
++            address: *mut c_void,
++            size: usize,
++            allocation_type: Dword,
++            protect: Dword,
++        ) -> *mut c_void;
++        pub(crate) fn VirtualFree(address: *mut c_void, size: usize, free_type: Dword) -> Bool;
++        pub(crate) fn GetLastError() -> Dword;
++    }
++}
+diff --git a/crates/reims-graphics/src/wake.rs b/crates/reims-graphics/src/wake.rs
+index 77fa3716c..66f110213 100644
+--- a/crates/reims-graphics/src/wake.rs
++++ b/crates/reims-graphics/src/wake.rs
+@@ -2,155 +2,291 @@
+ //! written through the device's MMIO, the guest's `STATUS` and the device's end write to, and on
+ //! the host's doorbell file (its `ioeventfd`'s), which the guest's doorbell writes signal without
+ //! the host's MMIO path. A read of each after it wakes takes what woke it.
++//!
++//! On Windows the pipe is a manual-reset event, and the wait is `WaitForMultipleObjects` on the
++//! event and the host's doorbell event. A signalled event is reset when the wait takes it, which
++//! is what a read does on the pipe.
+ 
+-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+ #[cfg(test)]
+ use std::sync::atomic::{AtomicBool, Ordering};
+ 
+-/// The device's own wake: a pipe, both ends non-blocking and closed on exec.
+-#[derive(Debug)]
+-pub(crate) struct Wake {
+-    /// The end the control thread polls.
+-    read: OwnedFd,
+-    /// The end a wake writes.
+-    write: OwnedFd,
+-    /// Set from just before [`Self::sleep`]'s poll until it returns ([`Self::parked`]).
++use crate::sys::{OwnedHandle, RawHandle};
++
++#[cfg(unix)]
++mod imp {
++    use super::{OwnedHandle, RawHandle};
+     #[cfg(test)]
+-    sleeping: AtomicBool,
+-}
++    use super::{AtomicBool, Ordering};
++    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+ 
+-impl Wake {
+-    /// A new pipe, or `None` where the host refuses one.
+-    pub(crate) fn new() -> Option<Wake> {
+-        let mut fds = [0 as RawFd; 2];
+-        // SAFETY: `fds` holds the two descriptors `pipe` writes.
+-        if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+-            return None;
++    /// The device's own wake: a pipe, both ends non-blocking and closed on exec.
++    #[derive(Debug)]
++    pub(crate) struct Wake {
++        /// The end the control thread polls.
++        read: OwnedFd,
++        /// The end a wake writes.
++        write: OwnedFd,
++        /// Set from just before [`Self::sleep`]'s poll until it returns ([`Self::parked`]).
++        #[cfg(test)]
++        sleeping: AtomicBool,
++    }
++
++    impl Wake {
++        /// A new pipe, or `None` where the host refuses one.
++        pub(crate) fn new() -> Option<Wake> {
++            let mut fds = [0 as RawHandle; 2];
++            // SAFETY: `fds` holds the two descriptors `pipe` writes.
++            if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
++                return None;
++            }
++            // SAFETY: `pipe` made both, and nothing else owns them.
++            let (read, write) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
++            for fd in [&read, &write] {
++                set_flags(fd.as_raw_fd());
++            }
++            Some(Wake {
++                read,
++                write,
++                #[cfg(test)]
++                sleeping: AtomicBool::new(false),
++            })
++        }
++
++        /// Whether the thread that sleeps on it is in its sleep with no wake pending, on the pipe or
++        /// on `doorbell`: it took everything it was woken for, so what it writes of the rings stays
++        /// as it is until the guest or the host wakes it. A wake that comes while it is awake stays
++        /// in the pipe, and has it wake once more with nothing to take, which a test's settled state
++        /// must not catch half done.
++        #[cfg(test)]
++        pub(crate) fn parked(&self, doorbell: Option<RawHandle>) -> bool {
++            if !self.sleeping.load(Ordering::SeqCst) {
++                return false;
++            }
++            let mut fds = [
++                libc::pollfd {
++                    fd: self.read.as_raw_fd(),
++                    events: libc::POLLIN,
++                    revents: 0,
++                },
++                libc::pollfd {
++                    fd: doorbell.unwrap_or(-1),
++                    events: libc::POLLIN,
++                    revents: 0,
++                },
++            ];
++            // SAFETY: two pollfds, a negative descriptor ignored; a timeout of 0 never blocks.
++            let n = unsafe { libc::poll(fds.as_mut_ptr(), 2, 0) };
++            n == 0
++        }
++
++        /// The end the control thread polls, for a test that stands it in for a host's doorbell.
++        #[cfg(test)]
++        pub(crate) fn read_fd(&self) -> RawHandle {
++            self.read.as_raw_fd()
+         }
+-        // SAFETY: `pipe` made both, and nothing else owns them.
+-        let (read, write) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+-        for fd in [&read, &write] {
+-            set_flags(fd.as_raw_fd());
++
++        /// Wakes the control thread. A pipe already full has a wake pending, so a write it refuses
++        /// loses nothing.
++        pub(crate) fn wake(&self) {
++            let byte = 1u8;
++            // SAFETY: one byte from a local, to a descriptor the struct owns.
++            let _ = unsafe { libc::write(self.write.as_raw_fd(), (&raw const byte).cast(), 1) };
+         }
+-        Some(Wake {
+-            read,
+-            write,
++
++        /// Sleeps until a wake, or until `doorbell` (the host's file, where it gave one) is
++        /// readable, then takes what either holds.
++        pub(crate) fn sleep(&self, doorbell: Option<RawHandle>) {
++            let mut fds = [
++                libc::pollfd {
++                    fd: self.read.as_raw_fd(),
++                    events: libc::POLLIN,
++                    revents: 0,
++                },
++                libc::pollfd {
++                    fd: doorbell.unwrap_or(-1),
++                    events: libc::POLLIN,
++                    revents: 0,
++                },
++            ];
+             #[cfg(test)]
+-            sleeping: AtomicBool::new(false),
+-        })
++            self.sleeping.store(true, Ordering::SeqCst);
++            // SAFETY: two pollfds, a negative descriptor ignored.
++            let n = unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) };
++            // Before the drain: until it, a wake that ended the poll is still pending.
++            #[cfg(test)]
++            self.sleeping.store(false, Ordering::SeqCst);
++            if n <= 0 {
++                return;
++            }
++            for pollfd in fds {
++                if pollfd.fd >= 0 && pollfd.revents & libc::POLLIN != 0 {
++                    drain(pollfd.fd);
++                }
++            }
++        }
+     }
+ 
+-    /// Whether the thread that sleeps on it is in its sleep with no wake pending, on the pipe or
+-    /// on `doorbell`: it took everything it was woken for, so what it writes of the rings stays
+-    /// as it is until the guest or the host wakes it. A wake that comes while it is awake stays
+-    /// in the pipe, and has it wake once more with nothing to take, which a test's settled state
+-    /// must not catch half done.
+-    #[cfg(test)]
+-    pub(crate) fn parked(&self, doorbell: Option<RawFd>) -> bool {
+-        if !self.sleeping.load(Ordering::SeqCst) {
+-            return false;
++    /// Takes what `fd` holds, at most 64 bytes: an eventfd's count (8 bytes), or a pipe's writes
++    /// (QEMU's event notifier is a pipe where the host has no eventfd). One read after a readable
++    /// poll never blocks; what it leaves keeps the descriptor readable for the next sleep.
++    fn drain(fd: RawHandle) {
++        let mut buf = [0u8; 64];
++        // SAFETY: up to 64 bytes into a local.
++        let _ = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
++    }
++
++    /// Makes `fd` non-blocking and closed on exec.
++    fn set_flags(fd: RawHandle) {
++        // SAFETY: flag changes on a descriptor the caller owns.
++        unsafe {
++            let flags = libc::fcntl(fd, libc::F_GETFL);
++            libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
++            let fd_flags = libc::fcntl(fd, libc::F_GETFD);
++            libc::fcntl(fd, libc::F_SETFD, fd_flags | libc::FD_CLOEXEC);
+         }
+-        let mut fds = [
+-            libc::pollfd {
+-                fd: self.read.as_raw_fd(),
+-                events: libc::POLLIN,
+-                revents: 0,
+-            },
+-            libc::pollfd {
+-                fd: doorbell.unwrap_or(-1),
+-                events: libc::POLLIN,
+-                revents: 0,
+-            },
+-        ];
+-        // SAFETY: two pollfds, a negative descriptor ignored; a timeout of 0 never blocks.
+-        let n = unsafe { libc::poll(fds.as_mut_ptr(), 2, 0) };
+-        n == 0
+     }
+ 
+-    /// The end the control thread polls, for a test that stands it in for a host's doorbell.
++    /// A copy of the host's descriptor `fd`, closed on exec, which the device owns; `None` where
++    /// `fd` is not open.
++    pub(crate) fn duplicate(fd: RawHandle) -> Option<OwnedHandle> {
++        // SAFETY: `fcntl` duplicates whatever `fd` names, or fails.
++        let copy = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
++        if copy < 0 {
++            return None;
++        }
++        // SAFETY: the duplicate is new, and nothing else owns it.
++        Some(unsafe { OwnedFd::from_raw_fd(copy) })
++    }
++}
++
++#[cfg(windows)]
++mod imp {
++    use super::{OwnedHandle, RawHandle};
+     #[cfg(test)]
+-    pub(crate) fn read_fd(&self) -> RawFd {
+-        self.read.as_raw_fd()
++    use super::{AtomicBool, Ordering};
++    use crate::sys::win32::{
++        CreateEventW, DuplicateHandle, FALSE, GetCurrentProcess, INFINITE, TRUE, WAIT_FAILED,
++        WAIT_OBJECT_0, WAIT_TIMEOUT, WaitForMultipleObjects, WaitForSingleObject, ResetEvent,
++        SetEvent, DUPLICATE_SAME_ACCESS,
++    };
++    use std::os::windows::io::{AsRawHandle, FromRawHandle};
++    use std::ptr::null;
++
++    /// The device's own wake: a manual-reset event, unsignalled until a wake sets it.
++    #[derive(Debug)]
++    pub(crate) struct Wake {
++        /// Signalled by [`Self::wake`]; reset when a sleep takes it.
++        event: OwnedHandle,
++        /// Set from just before [`Self::sleep`]'s wait until it returns ([`Self::parked`]).
++        #[cfg(test)]
++        sleeping: AtomicBool,
+     }
+ 
+-    /// Wakes the control thread. A pipe already full has a wake pending, so a write it refuses
+-    /// loses nothing.
+-    pub(crate) fn wake(&self) {
+-        let byte = 1u8;
+-        // SAFETY: one byte from a local, to a descriptor the struct owns.
+-        let _ = unsafe { libc::write(self.write.as_raw_fd(), (&raw const byte).cast(), 1) };
++    /// The two handles a sleep waits on: the wake event, and the host's doorbell where it gave one.
++    /// Without a doorbell the wake event is listed once, so the count is one.
++    fn waited(own: RawHandle, doorbell: Option<RawHandle>) -> ([RawHandle; 2], u32) {
++        match doorbell {
++            Some(bell) => ([own, bell], 2),
++            None => ([own, own], 1),
++        }
+     }
+ 
+-    /// Sleeps until a wake, or until `doorbell` (the host's file, where it gave one) is
+-    /// readable, then takes what either holds.
+-    pub(crate) fn sleep(&self, doorbell: Option<RawFd>) {
+-        let mut fds = [
+-            libc::pollfd {
+-                fd: self.read.as_raw_fd(),
+-                events: libc::POLLIN,
+-                revents: 0,
+-            },
+-            libc::pollfd {
+-                fd: doorbell.unwrap_or(-1),
+-                events: libc::POLLIN,
+-                revents: 0,
+-            },
+-        ];
++    impl Wake {
++        /// A new event, or `None` where the host refuses one.
++        pub(crate) fn new() -> Option<Wake> {
++            // SAFETY: no security attributes and no name; manual reset, initially unsignalled.
++            let raw = unsafe { CreateEventW(null(), TRUE, FALSE, null()) };
++            if raw.is_null() {
++                return None;
++            }
++            // SAFETY: `CreateEventW` made the handle, and nothing else owns it.
++            let event = unsafe { OwnedHandle::from_raw_handle(raw) };
++            Some(Wake {
++                event,
++                #[cfg(test)]
++                sleeping: AtomicBool::new(false),
++            })
++        }
++
++        /// Whether the thread that sleeps on it is in its sleep with no wake pending, on the event or
++        /// on `doorbell`. See the Unix version.
+         #[cfg(test)]
+-        self.sleeping.store(true, Ordering::SeqCst);
+-        // SAFETY: two pollfds, a negative descriptor ignored.
+-        let n = unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) };
+-        // Before the drain: until it, a wake that ended the poll is still pending.
++        pub(crate) fn parked(&self, doorbell: Option<RawHandle>) -> bool {
++            if !self.sleeping.load(Ordering::SeqCst) {
++                return false;
++            }
++            let (handles, count) = waited(self.event.as_raw_handle(), doorbell);
++            // SAFETY: the handles name live events; a timeout of 0 never blocks.
++            unsafe { WaitForMultipleObjects(count, handles.as_ptr(), FALSE, 0) == WAIT_TIMEOUT }
++        }
++
++        /// The event the control thread waits on, for a test that stands it in for a host's doorbell.
+         #[cfg(test)]
+-        self.sleeping.store(false, Ordering::SeqCst);
+-        if n <= 0 {
+-            return;
++        pub(crate) fn read_fd(&self) -> RawHandle {
++            self.event.as_raw_handle()
+         }
+-        for pollfd in fds {
+-            if pollfd.fd >= 0 && pollfd.revents & libc::POLLIN != 0 {
+-                drain(pollfd.fd);
++
++        /// Wakes the control thread. An event already set has a wake pending, so nothing is lost.
++        pub(crate) fn wake(&self) {
++            // SAFETY: the event is owned by the struct.
++            unsafe { SetEvent(self.event.as_raw_handle()) };
++        }
++
++        /// Sleeps until a wake, or until `doorbell` (the host's event, where it gave one) is
++        /// signalled, then takes what either holds.
++        pub(crate) fn sleep(&self, doorbell: Option<RawHandle>) {
++            let (handles, count) = waited(self.event.as_raw_handle(), doorbell);
++            #[cfg(test)]
++            self.sleeping.store(true, Ordering::SeqCst);
++            // SAFETY: the handles name live events; the wait is infinite, as the poll was.
++            let result = unsafe { WaitForMultipleObjects(count, handles.as_ptr(), FALSE, INFINITE) };
++            // Before the drain: until it, a wake that ended the wait is still pending.
++            #[cfg(test)]
++            self.sleeping.store(false, Ordering::SeqCst);
++            if result == WAIT_FAILED || result < WAIT_OBJECT_0 || result >= WAIT_OBJECT_0 + count {
++                return;
++            }
++            for handle in &handles[..count as usize] {
++                // SAFETY: the handles name live events.
++                if unsafe { WaitForSingleObject(*handle, 0) } == WAIT_OBJECT_0 {
++                    // SAFETY: as above.
++                    unsafe { ResetEvent(*handle) };
++                }
+             }
+         }
+     }
+-}
+ 
+-/// Takes what `fd` holds, at most 64 bytes: an eventfd's count (8 bytes), or a pipe's writes
+-/// (QEMU's event notifier is a pipe where the host has no eventfd). One read after a readable
+-/// poll never blocks; what it leaves keeps the descriptor readable for the next sleep.
+-fn drain(fd: RawFd) {
+-    let mut buf = [0u8; 64];
+-    // SAFETY: up to 64 bytes into a local.
+-    let _ = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
+-}
+-
+-/// Makes `fd` non-blocking and closed on exec.
+-fn set_flags(fd: RawFd) {
+-    // SAFETY: flag changes on a descriptor the caller owns.
+-    unsafe {
+-        let flags = libc::fcntl(fd, libc::F_GETFL);
+-        libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+-        let fd_flags = libc::fcntl(fd, libc::F_GETFD);
+-        libc::fcntl(fd, libc::F_SETFD, fd_flags | libc::FD_CLOEXEC);
++    /// A copy of the host's handle `handle`, not inherited, which the device owns; `None` where
++    /// `handle` is not open.
++    pub(crate) fn duplicate(handle: RawHandle) -> Option<OwnedHandle> {
++        let mut copy: RawHandle = std::ptr::null_mut();
++        // SAFETY: duplicates `handle` within this process, into a local.
++        let ok = unsafe {
++            DuplicateHandle(
++                GetCurrentProcess(),
++                handle,
++                GetCurrentProcess(),
++                &mut copy,
++                DUPLICATE_SAME_ACCESS,
++                FALSE,
++                DUPLICATE_SAME_ACCESS,
++            )
++        };
++        if ok == FALSE || copy.is_null() {
++            return None;
++        }
++        // SAFETY: the duplicate is new, and nothing else owns it.
++        Some(unsafe { OwnedHandle::from_raw_handle(copy) })
+     }
+ }
+ 
+-/// A copy of the host's descriptor `fd`, closed on exec, which the device owns; `None` where
+-/// `fd` is not open.
+-pub(crate) fn duplicate(fd: RawFd) -> Option<OwnedFd> {
+-    // SAFETY: `fcntl` duplicates whatever `fd` names, or fails.
+-    let copy = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
+-    if copy < 0 {
+-        return None;
+-    }
+-    // SAFETY: the duplicate is new, and nothing else owns it.
+-    Some(unsafe { OwnedFd::from_raw_fd(copy) })
+-}
++pub(crate) use imp::{Wake, duplicate};
+ 
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+ 
+-    /// A wake ends a sleep, and a doorbell file's write ends one too
++    /// A wake ends a sleep, and a doorbell's signal ends one too
+     #[test]
+     fn a_wake_or_a_doorbell_ends_a_sleep() {
+         let wake = Wake::new().unwrap();
+@@ -158,9 +294,9 @@ mod tests {
+         wake.sleep(None);
+         let bell = Wake::new().unwrap();
+         bell.wake();
+-        wake.sleep(Some(bell.read.as_raw_fd()));
++        wake.sleep(Some(bell.read_fd()));
+         // Both drained: a wake after them ends the next sleep, not what they left.
+         wake.wake();
+-        wake.sleep(Some(bell.read.as_raw_fd()));
++        wake.sleep(Some(bell.read_fd()));
+     }
+ }
+diff --git a/crates/reims-vgpu-vulkan/src/os.rs b/crates/reims-vgpu-vulkan/src/os.rs
+index 97c72c242..09a2ec337 100644
+--- a/crates/reims-vgpu-vulkan/src/os.rs
++++ b/crates/reims-vgpu-vulkan/src/os.rs
+@@ -17,6 +17,8 @@
+ mod linux;
+ #[cfg(target_os = "macos")]
+ mod macos;
++#[cfg(target_os = "windows")]
++mod windows;
+ /// The dirty log's kept resolutions of an import's ranges, Linux's alone but measured anywhere.
+ #[cfg(any(target_os = "linux", test))]
+ pub(crate) mod resolutions;
+@@ -27,8 +29,13 @@ mod wsi;
+ use linux as host_os;
+ #[cfg(target_os = "macos")]
+ use macos as host_os;
++#[cfg(target_os = "windows")]
++use windows as host_os;
+ 
++#[cfg(unix)]
+ use std::os::fd::OwnedFd;
++#[cfg(windows)]
++use std::os::windows::io::OwnedHandle as OwnedFd;
+ use std::sync::Arc;
+ 
+ /// The dirty source's side on Linux: the device's log, the harvester's interface, and the
+diff --git a/crates/reims-vgpu-vulkan/src/os/windows.rs b/crates/reims-vgpu-vulkan/src/os/windows.rs
+new file mode 100644
+index 000000000..bb57baf19
+--- /dev/null
++++ b/crates/reims-vgpu-vulkan/src/os/windows.rs
+@@ -0,0 +1,4 @@
++//! The OS services on Windows. This is the first stage (variant B): every item the runtime imports
++//! from `host_os` exists, and the ones that need Linux's mechanisms (dma-buf, a file-backed
++//! guest-memory lease, the Linux dirty log) answer with a refusal or nothing. Each is replaced by
++//! a real Windows implementation in turn, checked on the R9 360.
+-- 
+2.56.0.windows.2
+

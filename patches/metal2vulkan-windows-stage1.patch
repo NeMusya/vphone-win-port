@@ -1,0 +1,112 @@
+From e429644085670e687e2479bb13e7fb2d0b214677 Mon Sep 17 00:00:00 2001
+From: NeMusya <NeMusya@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 23:33:07 +0300
+Subject: [PATCH] Windows port, stage 1: dirty_pages and rotation on all hosts;
+ dma_buf Unix-only; foreign_acquirer module; ImportHold::wait
+
+---
+ crates/metal2vulkan-runtime/src/dma_buf.rs    | 10 ----------
+ .../src/foreign_acquirer.rs                   | 19 +++++++++++++++++++
+ crates/metal2vulkan-runtime/src/lib.rs        |  3 ++-
+ crates/metal2vulkan-runtime/src/rebind.rs     |  8 +++-----
+ crates/metal2vulkan-runtime/src/texture.rs    |  1 -
+ 5 files changed, 24 insertions(+), 17 deletions(-)
+ create mode 100644 crates/metal2vulkan-runtime/src/foreign_acquirer.rs
+
+diff --git a/crates/metal2vulkan-runtime/src/dma_buf.rs b/crates/metal2vulkan-runtime/src/dma_buf.rs
+index 6a844ebbb..3cbb50ed4 100644
+--- a/crates/metal2vulkan-runtime/src/dma_buf.rs
++++ b/crates/metal2vulkan-runtime/src/dma_buf.rs
+@@ -849,16 +849,6 @@ impl Device {
+         }
+     }
+ 
+-    /// The queue family the first move of an image over dma-buf pages acquires it for: the
+-    /// device's one family, or `VK_QUEUE_FAMILY_IGNORED` where its images are concurrent among
+-    /// several (`sharing.rs`), as Vulkan has an acquire of such an image name it.
+-    pub(super) fn foreign_acquirer(&self) -> u32 {
+-        match &self.shared().queue_families[..] {
+-            [family] => *family,
+-            _ => vk::QUEUE_FAMILY_IGNORED,
+-        }
+-    }
+-
+     /// [`Device::dma_buf_image`]'s image made and checked, unbound, with the request for its
+     /// pages; why not where the device makes none before the source is asked.
+     fn dma_buf_image_unbound(
+diff --git a/crates/metal2vulkan-runtime/src/foreign_acquirer.rs b/crates/metal2vulkan-runtime/src/foreign_acquirer.rs
+new file mode 100644
+index 000000000..e0015cd0f
+--- /dev/null
++++ b/crates/metal2vulkan-runtime/src/foreign_acquirer.rs
+@@ -0,0 +1,19 @@
++//! The queue family an image over dma-buf pages is first acquired for. It is queue selection
++//! alone: no system call, so it is built on every platform, where it is only reached through
++//! dma-buf images, which exist on Linux.
++
++use ash::vk;
++
++use crate::device::Device;
++
++impl Device {
++    /// The queue family the first move of an image over dma-buf pages acquires it for: the
++    /// device's one family, or `VK_QUEUE_FAMILY_IGNORED` where its images are concurrent among
++    /// several (`sharing.rs`), as Vulkan has an acquire of such an image name it.
++    pub(crate) fn foreign_acquirer(&self) -> u32 {
++        match &self.shared().queue_families[..] {
++            [family] => *family,
++            _ => vk::QUEUE_FAMILY_IGNORED,
++        }
++    }
++}
+diff --git a/crates/metal2vulkan-runtime/src/lib.rs b/crates/metal2vulkan-runtime/src/lib.rs
+index 606eab532..8d406239f 100644
+--- a/crates/metal2vulkan-runtime/src/lib.rs
++++ b/crates/metal2vulkan-runtime/src/lib.rs
+@@ -78,10 +78,11 @@ mod derived;
+ mod descriptor_arena;
+ mod detach;
+ mod device;
+-#[cfg(unix)]
+ mod dirty_pages;
+ mod dispatch_execute;
++#[cfg(unix)]
+ mod dma_buf;
++mod foreign_acquirer;
+ mod draw_source;
+ mod driver_defects;
+ mod driver_facts;
+diff --git a/crates/metal2vulkan-runtime/src/rebind.rs b/crates/metal2vulkan-runtime/src/rebind.rs
+index 6c16a3185..60de73bb6 100644
+--- a/crates/metal2vulkan-runtime/src/rebind.rs
++++ b/crates/metal2vulkan-runtime/src/rebind.rs
+@@ -789,11 +789,9 @@ pub(super) enum ImportHold {
+ impl ImportHold {
+     /// Held weakly from now on.
+     fn wait(&mut self) {
+-        match self {
+-            #[cfg(unix)]
+-            ImportHold::Held(held) => *self = ImportHold::Waiting(Arc::downgrade(held)),
+-            #[cfg(unix)]
+-            ImportHold::Waiting(_) => {}
++        #[cfg(unix)]
++        if let ImportHold::Held(held) = self {
++            *self = ImportHold::Waiting(Arc::downgrade(held));
+         }
+     }
+ 
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index d5c3cfe5e..277970fa0 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -167,7 +167,6 @@ pub(crate) mod host_shadow;
+ mod in_place_image;
+ pub(super) mod kept_image;
+ pub(super) mod requirements;
+-#[cfg(unix)]
+ mod rotation;
+ mod shared;
+ mod staging_copy;
+-- 
+2.56.0.windows.2
+
