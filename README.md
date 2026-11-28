@@ -168,6 +168,37 @@ Not working yet:
 - The window control channel and toolbar on Windows (named pipe, `button <id>` events).
 - The VOL+/VOL-/POWER control window (planned as an egui client).
 
+## reims-graphics on Windows (patches/reims-graphics-windows.patch)
+
+Applies to the `vphone-next4` branch of reims-vgpu (clone state at the time of writing; the
+working tree was normalised to LF, so `git status` lists every file as modified until the index
+is refreshed; the diff is what counts).
+
+- `sys.rs`: one name for the host handle (`OwnedFd`/`OwnedHandle`), `raw()`, `INVALID_RAW`,
+  `monotonic_ns()` (CLOCK_MONOTONIC / QueryPerformanceCounter), `Mapping` (mmap / VirtualAlloc),
+  and the few Win32 declarations needed, with no new crate.
+- `wake.rs`: Windows wake is a manual-reset event waited on with `WaitForMultipleObjects`
+  together with the host's doorbell event; the Unix path is unchanged.
+- `region.rs`, `keep.rs`, `device.rs`: moved onto `sys`. `set_doorbell` now takes `RawHandle`.
+- The Unix build of the changed crate still type-checks (`cargo check --target
+  x86_64-unknown-linux-gnu`). Not run on Linux.
+
+Verified on this PC:
+- `cargo check -p reims-graphics --target x86_64-pc-windows-gnu`: passes (33 errors before).
+- Windows test run, each test in its own process (`tools/run-tests-isolated.ps1`): 127 of 127 pass.
+- Run as a single process (`--test-threads=1`): 72 fail with `ERROR_COMMITMENT_LIMIT` (1455).
+
+Cause of the single-process failure: after `Device::drop` two strong references to `Shared`
+remain, and the region (1 GiB, committed whole on Windows) stays alive with them. One of the
+references is held by a thread or object that `end()` does not stop; not located yet. A wait in
+`Drop` did not help and was removed.
+
+Windows commits the whole region when it is made. `SEC_RESERVE` pagefile sections were tried for
+demand commit and fault on first touch, so they are not usable here.
+
+`tools/normalize-eol.ps1` converts a clone's text files from CRLF to LF. `tools/run-tests-isolated.ps1`
+runs the reims-graphics test binary one test per process.
+
 ## Next steps
 
 1. Windows OS layer for reims-vgpu-vulkan (`src/os/windows/`), mirroring `src/os/linux/`.
