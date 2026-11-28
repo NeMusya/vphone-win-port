@@ -186,12 +186,13 @@ is refreshed; the diff is what counts).
 Verified on this PC:
 - `cargo check -p reims-graphics --target x86_64-pc-windows-gnu`: passes (33 errors before).
 - Windows test run, each test in its own process (`tools/run-tests-isolated.ps1`): 127 of 127 pass.
-- Run as a single process (`--test-threads=1`): 72 fail with `ERROR_COMMITMENT_LIMIT` (1455).
+- Run as a single process (`--test-threads=1`): 124 of 127 pass, 3 ignored, 0 failed (27 s).
+  Earlier this run failed with `ERROR_COMMITMENT_LIMIT` (1455); fixed (see below).
 
-Cause of the single-process failure: after `Device::drop` two strong references to `Shared`
-remain, and the region (1 GiB, committed whole on Windows) stays alive with them. One of the
-references is held by a thread or object that `end()` does not stop; not located yet. A wait in
-`Drop` did not help and was removed.
+Cause of the single-process failure, now fixed: the refresh thread slept for a whole refresh
+period, and `end()` did not wake it. The device's last reference lived as long as that sleep, so
+the 1 GiB region it held was not given back before later tests mapped theirs. The sleep is now in
+slices of at most 10 ms and checks the end flag. Single-process run: 124 passed, 0 failed, 3 ignored.
 
 Windows commits the whole region when it is made. `SEC_RESERVE` pagefile sections were tried for
 demand commit and fault on first touch, so they are not usable here.
