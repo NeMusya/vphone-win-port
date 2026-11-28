@@ -1,0 +1,13 @@
+diff --git "a/D:\\vphone-win\\reims-vgpu-83dcaf58e484cff369996da7cc10a0cdd0dc8bc3\\crates\\reims-vgpu-window\\src\\lib.rs" "b/changes\\reims-vgpu-window\\src\\lib.rs"
+index 90073aa..d7e1899 100644
+--- "a/D:\\vphone-win\\reims-vgpu-83dcaf58e484cff369996da7cc10a0cdd0dc8bc3\\crates\\reims-vgpu-window\\src\\lib.rs"
++++ "b/changes\\reims-vgpu-window\\src\\lib.rs"
+@@ -60,7 +60,7 @@ pub mod scroll;
+ 
+ // The SDL3 window: Linux's (`native/linux.rs`), and macOS's with the `macos-sdl` feature, behind
+ // `REIMS_VGPU_WINDOW_IMPL`.
+-#[cfg(any(target_os = "linux", all(target_os = "macos", feature = "macos-sdl")))]
++#[cfg(any(target_os = "linux", windows, all(target_os = "macos", feature = "macos-sdl")))]
+ mod sdl;
+ 
+ pub use config::{

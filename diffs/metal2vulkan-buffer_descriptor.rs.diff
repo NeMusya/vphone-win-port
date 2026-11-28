@@ -1,0 +1,25 @@
+diff --git "a/D:\\backup\\buffer_descriptor.rs.orig" "b/changes\\metal2vulkan-runtime\\src\\buffer_descriptor.rs"
+index 2889abf..02ce327 100644
+--- "a/D:\\backup\\buffer_descriptor.rs.orig"
++++ "b/changes\\metal2vulkan-runtime\\src\\buffer_descriptor.rs"
+@@ -866,7 +866,19 @@ impl Device {
+         let pointer_types = start.and_then(|start| {
+             // SAFETY: the window's first byte is host memory of this process, aligned to the
+             // window (the caller's contract), which the query reads no further than.
+-            unsafe { importer.memory_types(raw_device, start) }.ok()
++            match unsafe { importer.memory_types(raw_device, start) } {
++                Ok(types) => Some(types),
++                Err(error) => {
++                    // Without the pointer's types the refusal check cannot run, so the spec
++                    // buffer is kept as before; the error is logged so a driver failure here
++                    // is not silent.
++                    eprintln!(
++                        "reims-vgpu: could not query the host pointer's memory types ({error:?}); \
++                         the buffer is made with the host-allocation handle type"
++                    );
++                    None
++                }
++            }
+         });
+         let make_sized = |base: u64, size: u64| {
+             let buffer = make_with(base, size, true)?;

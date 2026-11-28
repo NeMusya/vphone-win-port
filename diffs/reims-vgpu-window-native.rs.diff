@@ -1,0 +1,13 @@
+diff --git "a/D:\\vphone-win\\reims-vgpu-83dcaf58e484cff369996da7cc10a0cdd0dc8bc3\\crates\\reims-vgpu-window\\src\\native.rs" "b/changes\\reims-vgpu-window\\src\\native.rs"
+index da7d6be..8a86cc5 100644
+--- "a/D:\\vphone-win\\reims-vgpu-83dcaf58e484cff369996da7cc10a0cdd0dc8bc3\\crates\\reims-vgpu-window\\src\\native.rs"
++++ "b/changes\\reims-vgpu-window\\src\\native.rs"
+@@ -24,6 +24,8 @@ pub use linux::FrameSink;
+ pub use windows::FrameSink;
+ #[cfg(windows)]
+ pub(crate) use windows::{Surface, close, cursor_changed, guest_mode_changed, host_screens, now, open};
++#[cfg(windows)]
++pub(crate) use windows::sdl as sdl_os;
+ #[cfg(target_os = "linux")]
+ pub(crate) use linux::{
+     Surface, close, cursor_changed, guest_mode_changed, host_screens, now, open, sdl as sdl_os,

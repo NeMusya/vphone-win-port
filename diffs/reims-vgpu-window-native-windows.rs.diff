@@ -1,0 +1,119 @@
+diff --git "a/D:\\vphone-win\\reims-vgpu-83dcaf58e484cff369996da7cc10a0cdd0dc8bc3\\crates\\reims-vgpu-window\\src\\native\\windows.rs" "b/changes\\reims-vgpu-window\\src\\native\\windows.rs"
+index 8d9c029..65666b7 100644
+--- "a/D:\\vphone-win\\reims-vgpu-83dcaf58e484cff369996da7cc10a0cdd0dc8bc3\\crates\\reims-vgpu-window\\src\\native\\windows.rs"
++++ "b/changes\\reims-vgpu-window\\src\\native\\windows.rs"
+@@ -1,68 +1,68 @@
+-//! The window backend on Windows: a **compile-only scaffold**.
+-//!
+-//! The types and functions the window handle and the screen list need are here, so the crate
+-//! type-checks for Windows. Nothing opens a window: `open` stops the process with a message, the
+-//! screen list is empty, and the clock is real. A Windows window (SDL3 or Win32 with
+-//! `VK_KHR_win32_surface`) is not written yet.
++//! The window on Linux: SDL3's, on Wayland or X11, drawn through Vulkan. The window's shell and
++//! cursor are SDL's shared ones (`crate::sdl`), and what Linux does its own way is here: SDL runs
++//! on the library's UI thread (`ui`), where the window opens, changes and ends, as `sdl` places,
++//! sizes and ends it, and its events become the host's input (`input`, `keymap`); each window's
++//! render thread draws into its swapchain (`render`). With `REIMS_VGPU_WINDOW_CONTROL` set, a
++//! control socket turns the windows' images and shows a button bar beside them (`control`,
++//! `crate::decor`). This file is what the shared window code
++//! asks of it: what draws into the window ([`FrameSink`]), the window's opening, changes and end,
++//! posted to the UI thread, and the host's screens as SDL lists them.
++
++mod control;
++mod input;
++mod keymap;
++mod render;
++pub(crate) mod sdl;
++mod ui;
+ 
+ use std::sync::Arc;
+ 
+ use reims_vgpu_core::platform::os::{Clock as _, MonoTime};
+ use reims_vgpu_vulkan::os::OsClock;
+ 
++pub use render::FrameSink;
++pub(crate) use render::Surface;
++
+ use crate::handle::Window;
+-use crate::present::{Presenter, VulkanTarget};
+ use crate::screens::HostScreen;
+-
+-/// A guest frame's destination, as the Linux and macOS backends define it.
+-pub trait FrameSink: Send + Sync {
+-    /// A presenter for the window's Vulkan target, made at the first draw.
+-    fn presenter(&self, target: &dyn VulkanTarget) -> Option<Box<dyn Presenter>>;
+-
+-    /// Where the guest's cursor is, in the frame, when the guest draws it.
+-    fn guest_cursor_position(&self) -> Option<(u16, u16)> {
+-        None
+-    }
++use crate::sdl::shell;
++
++/// Binds the control socket where it is asked for and not yet bound (`control`), starts
++/// `window`'s render thread and posts its opening to the UI thread, starting that where it
++/// has not started.
++pub(crate) fn open(window: &Arc<Window>) {
++    control::start();
++    render::start(Arc::clone(window));
++    let window = Arc::downgrade(window);
++    ui::post(move || {
++        if let Some(window) = window.upgrade() {
++            window.opening();
++            shell::open(&window);
++        }
++    });
+ }
+ 
+-/// A window's surface flags: the scaffold has no presentation, so these only record requests.
+-#[derive(Debug, Default)]
+-pub(crate) struct Surface;
+-
+-impl Surface {
+-    /// An empty surface: no window, no layout, not shown.
+-    pub(crate) fn new() -> Surface {
+-        Surface
+-    }
+-
+-    /// A draw was requested. Nothing is drawn by the scaffold.
+-    pub(crate) fn request_draw(&self) {}
+-
+-    /// The window closed. Nothing to tear down in the scaffold.
+-    pub(crate) fn close(&self) {}
++/// Posts to the UI thread that the guest of window `id` set a mode.
++pub(crate) fn guest_mode_changed(id: u64) {
++    ui::post(move || shell::guest_mode_changed(id));
+ }
+ 
+-fn missing(what: &str) -> ! {
+-    panic!("reims-vgpu window on Windows: {what} is not implemented yet (compile-only scaffold)")
++/// Posts a cursor refresh of window `id` to the UI thread.
++pub(crate) fn cursor_changed(id: u64) {
++    ui::post(move || shell::cursor_changed(id));
+ }
+ 
+-/// Opening a window is not written for Windows yet.
+-pub(crate) fn open(_window: &Arc<Window>) {
+-    missing("opening a window")
++/// Posts the close of window `id` to the UI thread.
++pub(crate) fn close(id: u64) {
++    ui::post(move || shell::close(id));
+ }
+ 
+-pub(crate) fn guest_mode_changed(_id: u64) {}
+-
+-pub(crate) fn cursor_changed(_id: u64) {}
+-
+-pub(crate) fn close(_id: u64) {}
+-
+-/// The monotonic clock the window's timings use: the same one the Vulkan platform reads.
++/// Now, on the monotonic clock the library's platform reads (`OsClock`).
+ pub(crate) fn now() -> MonoTime {
+     OsClock::new().now_mono()
+ }
+ 
+-/// The host's screens: none are listed until a Windows screen query is written.
++/// The host's screens, as SDL lists them (`ui`).
+ pub(crate) fn host_screens() -> Vec<HostScreen> {
+-    Vec::new()
++    ui::screens()
+ }

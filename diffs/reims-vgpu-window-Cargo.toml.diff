@@ -1,0 +1,13 @@
+diff --git "a/D:\\vphone-win\\reims-vgpu-83dcaf58e484cff369996da7cc10a0cdd0dc8bc3\\crates\\reims-vgpu-window\\Cargo.toml" "b/changes\\reims-vgpu-window\\Cargo.toml"
+index 188f5bf..8eee738 100644
+--- "a/D:\\vphone-win\\reims-vgpu-83dcaf58e484cff369996da7cc10a0cdd0dc8bc3\\crates\\reims-vgpu-window\\Cargo.toml"
++++ "b/changes\\reims-vgpu-window\\Cargo.toml"
+@@ -36,6 +36,8 @@ macos-sdl = ["dep:sdl3-sys"]
+ # and the metal crate's message layer and threads.
+ [target.'cfg(windows)'.dependencies]
+ reims-vgpu-vulkan.workspace = true
++# The window on Windows (`native/windows/sdl.rs`): SDL3, as on Linux.
++sdl3-sys.workspace = true
+ 
+ [target.'cfg(target_os = "macos")'.dependencies]
+ reims-vgpu-metal.workspace = true

@@ -1,0 +1,38 @@
+diff --git "a/D:\\winvk-probe\\src\\main.rs" "b/changes\\winvk-probe-fallback\\src\\main.rs"
+index 6ac5758..b67661c 100644
+--- "a/D:\\winvk-probe\\src\\main.rs"
++++ "b/changes\\winvk-probe-fallback\\src\\main.rs"
+@@ -189,9 +189,30 @@ fn main() {
+         return;
+     };
+     let req = unsafe { device.get_buffer_memory_requirements(imported) };
+-    let Some(idx) = memory_type(&mem_props, req.memory_type_bits & host_bits, vk::MemoryPropertyFlags::empty()) else {
+-        println!("FAIL a memory type both the buffer and the host pointer accept");
+-        return;
++    let (imported, req, idx) = match memory_type(&mem_props, req.memory_type_bits & host_bits, vk::MemoryPropertyFlags::empty()) {
++        Some(idx) => {
++            println!("PASS a memory type both the buffer and the host pointer accept (spec path)");
++            (imported, req, idx)
++        }
++        None => {
++            // The runtime's fallback (host_buffer in the metal2vulkan patch): a buffer
++            // without the host-allocation handle type takes the pointer's types.
++            println!("  FALLBACK: the spec buffer takes none of the pointer's memory types; making a buffer without the handle type");
++            let bci2 = vk::BufferCreateInfo::default()
++                .size(size)
++                .usage(vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST)
++                .sharing_mode(vk::SharingMode::EXCLUSIVE);
++            let Some(plain) = report("create a buffer without the handle type", unsafe { device.create_buffer(&bci2, None) }) else {
++                return;
++            };
++            let preq = unsafe { device.get_buffer_memory_requirements(plain) };
++            let Some(pidx) = memory_type(&mem_props, preq.memory_type_bits & host_bits, vk::MemoryPropertyFlags::empty()) else {
++                println!("FAIL the fallback buffer shares no memory type with the pointer");
++                return;
++            };
++            println!("PASS the fallback buffer shares a memory type with the pointer");
++            (plain, preq, pidx)
++        }
+     };
+     let mut import = vk::ImportMemoryHostPointerInfoEXT::default()
+         .handle_type(vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT)
