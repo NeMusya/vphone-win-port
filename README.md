@@ -5,7 +5,9 @@ metal2vulkan) to native Windows. Nothing here runs a virtual machine yet. The co
 builds for Windows, and a handful of the individual pieces have been verified on real hardware,
 but the full path has not.
 
+## A message from NeMusya
 guys its not dead, i got banned off claude so i had to abandon it. i'll try to start again later, tho. Don't use this yet, use atomsprout/vphone-windows instead.
+
 ## What is here
 
 - `patches/`: patches against the upstream snapshots (see below).
@@ -235,3 +237,7 @@ runs the reims-graphics test binary one test per process.
 
 The upstream projects are licensed under GPL-2.0 and LGPL-3.0. This repository carries patches
 and notes only. Apple firmware is not included and must not be added.
+
+## Contact me:
+
+E-Mail: abaton045@gmail.com
